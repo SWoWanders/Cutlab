@@ -1,0 +1,9 @@
+{
+  "appId": "io.github.swowanders.cutlab",
+  "appName": "CutLab",
+  "webDir": "www",
+  "backgroundColor": "#0D0D0D",
+  "android": {
+    "allowMixedContent": false
+  }
+}
