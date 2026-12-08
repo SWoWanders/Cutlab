@@ -1369,8 +1369,8 @@ function initClipBody(clip){
   const canvas=$('cc-'+clip.id);
   if(!canvas)return;
   clipPlayers[clip.id]={raf:null,playing:false,localTime:0};
-  // Init render
-  renderClipFrame(clip,0,canvas);
+  // Init render: show the clip's first frame, not whatever frame the video was on
+  seekMainVid(clip.start_seconds).then(()=>renderClipFrame(clip,0,canvas));
   // Timeline scrubber
   const mt=$('mt-'+clip.id);
   if(mt){
@@ -1378,7 +1378,8 @@ function initClipBody(clip){
       const lt=+mt.value;
       clipPlayers[clip.id].localTime=lt;
       const absT=clip.start_seconds+lt;
-      seekMainVid(absT,()=>renderClipFrame(clip,lt,canvas));
+      if(clipPlayers[clip.id].playing)stopClipPlay(clip.id);
+      seekMainVid(absT).then(()=>renderClipFrame(clip,lt,canvas));
       $('mtime-'+clip.id).textContent=fmtTime(lt)+' / '+fmtTime(clip.end_seconds-clip.start_seconds);
     });
   }
@@ -1440,15 +1441,23 @@ window.clearCaptions=clearCaptions;
 window.exportClip=exportClip;
 window.toggleClipPlay=toggleClipPlay;
 
+// One seek at a time; resolves once the new frame is actually on screen
+// (Android often fires "seeked" before the frame is decoded).
+let _seekChain=Promise.resolve();
 function seekMainVid(t){
-  return new Promise(res=>{
-    const vid=$('mainVid');
-    let done=false;
-    const f=()=>{if(done)return;done=true;vid.removeEventListener('seeked',f);clearTimeout(to);res();};
-    const to=setTimeout(f,2500);
-    vid.addEventListener('seeked',f);
-    try{vid.currentTime=t;}catch(e){clearTimeout(to);res();}
+  const run=()=>new Promise(res=>{
+    const vid=$('mainVid');let done=false,to=null;
+    const finish=()=>{if(done)return;done=true;vid.removeEventListener('seeked',onSeeked);clearTimeout(to);res();};
+    const onSeeked=()=>{
+      if(vid.requestVideoFrameCallback){vid.requestVideoFrameCallback(()=>finish());setTimeout(finish,300);}
+      else setTimeout(finish,40);
+    };
+    to=setTimeout(finish,3000);
+    vid.addEventListener('seeked',onSeeked);
+    try{vid.currentTime=Math.max(0,t);}catch(e){finish();}
   });
+  _seekChain=_seekChain.then(run,run);
+  return _seekChain;
 }
 
 function renderClipFrame(clip,localTime,canvas){
@@ -1472,49 +1481,50 @@ function renderClipFrame(clip,localTime,canvas){
   drawCaptions(cx,cw,ch,localTime,clip);
 }
 
-function toggleClipPlay(id){
-  const clip=S.clips.find(c=>c.id===id);if(!clip)return;
+const PLAY_ICO=id=>`<svg id="mp-ico-${id}" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>`;
+const PAUSE_ICO=id=>`<svg id="mp-ico-${id}" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`;
+function setPlayIco(id,playing){const ico=$('mp-ico-'+id);if(ico)ico.outerHTML=playing?PAUSE_ICO(id):PLAY_ICO(id);}
+function stopClipPlay(id){
+  const p=clipPlayers[id];if(!p)return;
+  p.playing=false;cancelAnimationFrame(p.raf);
+  $('mainVid').pause();
+  setPlayIco(id,false);
+}
+function stopAllClipPlay(){Object.keys(clipPlayers).forEach(k=>{if(clipPlayers[k].playing)stopClipPlay(k);});}
+
+// Preview really plays the video (with sound) and paints each frame onto the clip canvas.
+// The old version re-seeked every animation frame, which Android never finishes, so it froze.
+async function toggleClipPlay(id){
+  const clip=S.clips.find(c=>String(c.id)===String(id));if(!clip)return;
   const player=clipPlayers[id];if(!player)return;
-  const canvas=$('cc-'+id);
-  const vid=$('mainVid');
-
-  if(player.playing){
-    player.playing=false;
-    cancelAnimationFrame(player.raf);
-    vid.pause();
-    const ico=$('mp-ico-'+id);
-    if(ico)ico.outerHTML=`<svg id="mp-ico-${id}" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>`;
-    return;
+  const canvas=$('cc-'+id),vid=$('mainVid');
+  if(player.playing){stopClipPlay(id);return;}
+  stopAllClipPlay();
+  const len=clip.end_seconds-clip.start_seconds;
+  if(player.localTime>=len-0.05)player.localTime=0;
+  player.playing=true;setPlayIco(id,true);
+  await seekMainVid(clip.start_seconds+player.localTime);
+  if(!player.playing)return;
+  vid.muted=false;
+  try{await vid.play();}
+  catch(e){
+    vid.muted=true;
+    try{await vid.play();}catch(e2){player.playing=false;setPlayIco(id,false);toast('Could not play the preview: '+e2.message,'err');return;}
   }
-
-  player.playing=true;
-  const ico=$('mp-ico-'+id);
-  if(ico)ico.outerHTML=`<svg id="mp-ico-${id}" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`;
-
-  const startAbsT=clip.start_seconds+player.localTime;
-  vid.currentTime=startAbsT;
-  let lastRealTime=null;
-
-  function loop(now){
+  const mt=$('mt-'+id);
+  const tick=()=>{
     if(!player.playing)return;
-    if(lastRealTime===null)lastRealTime=now;
-    const dt=(now-lastRealTime)/1000;lastRealTime=now;
-    player.localTime=Math.min(player.localTime+dt,clip.end_seconds-clip.start_seconds);
-    vid.currentTime=clip.start_seconds+player.localTime;
-    const mt=$('mt-'+id);
+    player.localTime=Math.max(0,Math.min(vid.currentTime-clip.start_seconds,len));
     if(mt)mt.value=player.localTime;
-    $('mtime-'+id).textContent=fmtTime(player.localTime)+' / '+fmtTime(clip.end_seconds-clip.start_seconds);
+    const tl=$('mtime-'+id);if(tl)tl.textContent=fmtTime(player.localTime)+' / '+fmtTime(len);
     renderClipFrame(clip,player.localTime,canvas);
-    if(player.localTime>=clip.end_seconds-clip.start_seconds){
-      player.playing=false;player.localTime=0;
-      const ico=$('mp-ico-'+id);
-      if(ico)ico.outerHTML=`<svg id="mp-ico-${id}" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>`;
-      if(mt)mt.value=0;
+    if(vid.currentTime>=clip.end_seconds-0.03||vid.ended){
+      stopClipPlay(id);player.localTime=0;if(mt)mt.value=0;
       return;
     }
-    player.raf=requestAnimationFrame(loop);
-  }
-  player.raf=requestAnimationFrame(loop);
+    player.raf=requestAnimationFrame(tick);
+  };
+  player.raf=requestAnimationFrame(tick);
 }
 
 /* ════════════════════════════════════════════════════════
@@ -1958,6 +1968,7 @@ async function exportClip(id){
   $('expCancelBtn').onclick=()=>{S.exportCancel=true;};
 
   const vid=$('mainVid');
+  stopAllClipPlay();
   vid.muted=true;vid.pause();
 
   try{
@@ -1982,12 +1993,18 @@ async function exportClip(id){
     if(clip.format==='9:16'){outH=vh;outW=Math.round(vh*9/16);}
     else if(clip.format==='1:1'){const s=Math.min(vw,vh);outW=outH=s;}
     else{outW=vw;outH=vh;}
-    outW=Math.floor(outW/2)*2;outH=Math.floor(outH/2)*2;
+    // keep within 1080p so phone hardware encoders accept it
+    const fit=Math.min(1,1920/Math.max(outW,outH),1080/Math.min(outW,outH));
+    outW=Math.floor(outW*fit/2)*2;outH=Math.floor(outH*fit/2)*2;
 
     // Codec selection
+    // H.264 level 4.0 first: the old level 3.0 (…1E) is too small for 1080p, so phones
+    // reported "supported" and then silently produced no frames.
     const codecs=[
-      {codec:'avc1.42E01E',muxCodec:'avc',name:'H.264'},
-      {codec:'avc1.42001E',muxCodec:'avc',name:'H.264 baseline'},
+      {codec:'avc1.42E028',muxCodec:'avc',name:'H.264 baseline'},
+      {codec:'avc1.4D0028',muxCodec:'avc',name:'H.264 main'},
+      {codec:'avc1.640028',muxCodec:'avc',name:'H.264 high'},
+      {codec:'avc1.42E01F',muxCodec:'avc',name:'H.264 baseline 3.1'},
       {codec:'vp09.00.10.08',muxCodec:'vp9',name:'VP9'}
     ];
     let chosen=null;
@@ -1996,30 +2013,44 @@ async function exportClip(id){
     }
     if(!chosen)throw new Error('No supported MP4 encoder on this device');
 
-    const target=new ArrayBufferTarget();
-    const muxer=new Muxer({target,video:{codec:chosen.muxCodec,width:outW,height:outH,frameRate:30},fastStart:'in-memory'});
-
-    // Audio
-    let audioBuf=null,sr=48000,nc=2,ae=null;
+    // Audio: decide BEFORE creating the muxer (the muxer only makes an audio track at creation;
+    // the old code added it afterwards, so audio was silently dropped)
+    let audioBuf=null,sr=48000,nc=2,ac=null;
     try{
       setExpStat('Extracting audio…');
-      const ab=await S.file.arrayBuffer();
-      const actx=new(window.AudioContext||window.webkitAudioContext)();
-      audioBuf=await actx.decodeAudioData(ab.slice(0));
-      sr=audioBuf.sampleRate;nc=Math.min(audioBuf.numberOfChannels,2);
-      actx.close();
-      const ac={codec:'mp4a.40.2',sampleRate:sr,numberOfChannels:nc,bitrate:128_000};
-      const asup=await AudioEncoder.isConfigSupported(ac);
-      if(asup.supported){
-        ae=new AudioEncoder({output:(c,m)=>muxer.addAudioChunk(c,m),error:e=>{throw e;}});
-        ae.configure(ac);
-        muxer.options.audio={codec:'aac',sampleRate:sr,numberOfChannels:nc};
+      if(S._expAudioFile===S.file&&S._expAudio){audioBuf=S._expAudio;}
+      else{
+        const ab=await S.file.arrayBuffer();
+        const OAC=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+        try{audioBuf=await new OAC(2,1,48000).decodeAudioData(ab.slice(0));}
+        catch(e){const actx=new(window.AudioContext||window.webkitAudioContext)();audioBuf=await actx.decodeAudioData(ab.slice(0));actx.close();}
+        S._expAudioFile=S.file;S._expAudio=audioBuf;
       }
-    }catch(e){console.warn('audio failed:',e);}
+      sr=audioBuf.sampleRate;nc=Math.min(audioBuf.numberOfChannels,2);
+      // AAC where the device has it, otherwise Opus (also valid inside MP4)
+      if(typeof AudioEncoder!=='undefined'){
+        for(const [codec,mux] of [['mp4a.40.2','aac'],['opus','opus']]){
+          const cfg={codec,sampleRate:sr,numberOfChannels:nc,bitrate:128_000};
+          try{if((await AudioEncoder.isConfigSupported(cfg)).supported){ac=cfg;ac.mux=mux;break;}}catch(e){}
+        }
+      }
+    }catch(e){console.warn('audio failed:',e);audioBuf=null;}
+
+    const target=new ArrayBufferTarget();
+    const muxer=new Muxer({target,
+      video:{codec:chosen.muxCodec,width:outW,height:outH,frameRate:30},
+      ...(ac?{audio:{codec:ac.mux,sampleRate:sr,numberOfChannels:nc}}:{}),
+      fastStart:'in-memory'});
+
+    // Encoder errors arrive in callbacks, where a throw is lost; keep them and check
+    let encErr=null,vChunks=0;
+    let ae=null;
+    if(ac){const{mux,...cfg}=ac;ae=new AudioEncoder({output:(c,m)=>muxer.addAudioChunk(c,m),error:e=>{encErr=encErr||e;}});ae.configure(cfg);}
 
     // Video encoder
     const vc={codec:chosen.codec,width:outW,height:outH,bitrate:5_000_000,framerate:30};
-    const ve=new VideoEncoder({output:(chunk,meta)=>muxer.addVideoChunk(chunk,meta),error:e=>{throw e;}});
+    if(chosen.muxCodec==='avc')vc.avc={format:'avc'};
+    const ve=new VideoEncoder({output:(chunk,meta)=>{vChunks++;muxer.addVideoChunk(chunk,meta);},error:e=>{encErr=encErr||e;}});
     ve.configure(vc);
 
     const fps=30;
@@ -2028,12 +2059,7 @@ async function exportClip(id){
     const c=document.createElement('canvas');c.width=outW;c.height=outH;
     const cx=c.getContext('2d',{alpha:false});
 
-    const seek=t=>new Promise(res=>{
-      let done=false;
-      const f=()=>{if(done)return;done=true;vid.removeEventListener('seeked',f);clearTimeout(to);res();};
-      const to=setTimeout(f,3000);vid.addEventListener('seeked',f);
-      try{vid.currentTime=t;}catch(e){clearTimeout(to);res();}
-    });
+    const seek=seekMainVid;
 
     setExpStat(`Encoding ${totalFrames} frames (${chosen.name})…`);
 
@@ -2041,8 +2067,8 @@ async function exportClip(id){
       if(S.exportCancel)throw new Error('cancelled');
       const sourceT=clip.start_seconds+(fi/fps);
       const localT=fi/fps;
+      if(encErr)throw new Error('Video encoder: '+(encErr.message||encErr));
       await seek(sourceT);
-      await new Promise(r=>setTimeout(r,8));
 
       // Draw frame with crop
       if(clip.format==='9:16'){
@@ -2059,8 +2085,10 @@ async function exportClip(id){
       // Draw captions
       drawCaptions(cx,outW,outH,localT,clip);
 
-      const frame=new VideoFrame(c,{timestamp:Math.round(localT*1_000_000)});
+      const frame=new VideoFrame(c,{timestamp:Math.round(localT*1_000_000),duration:Math.round(1_000_000/fps)});
       ve.encode(frame,{keyFrame:fi%30===0});frame.close();
+      // don't let the encoder queue run away on slow phones
+      while(ve.encodeQueueSize>8)await new Promise(r=>setTimeout(r,5));
 
       if(fi%6===0){
         setExpPct((fi/totalFrames)*80);
@@ -2071,6 +2099,8 @@ async function exportClip(id){
 
     setExpStat('Flushing video…');
     await ve.flush();ve.close();
+    if(encErr)throw new Error('Video encoder: '+(encErr.message||encErr));
+    if(!vChunks)throw new Error(`This device's ${chosen.name} encoder produced no video. Try the Original or 1:1 format.`);
     setExpPct(85);
 
     // Encode audio slice
@@ -2094,6 +2124,7 @@ async function exportClip(id){
         if(off%(spf*20)===0){setExpPct(85+(off/outSamples)*12);await new Promise(r=>setTimeout(r,0));}
       }
       await ae.flush();ae.close();
+      if(encErr)throw new Error('Audio encoder: '+(encErr.message||encErr));
     }
 
     setExpPct(99);setExpStat('Writing MP4…');
