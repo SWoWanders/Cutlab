@@ -1,0 +1,19 @@
+name = "cutlab"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+# Workers AI (free 10,000 neurons a day) — the fallback engine
+[ai]
+binding = "AI"
+
+# Optional: a KV namespace makes the daily fallback cap exact. Create one, paste its id, uncomment.
+# [[kv_namespaces]]
+# binding = "LIMITS"
+# id = "PASTE_KV_ID"
+
+[vars]
+ALLOWED_ORIGINS = "https://swowanders.github.io,https://www.swow.ca,https://localhost,app://local"
+WORKERS_AI_DAILY_CALLS = "40"
+
+# Secrets — set these in the dashboard (Settings > Variables and Secrets > type Secret),
+# or with:  npx wrangler secret put GEMINI_KEY   and   npx wrangler secret put GROQ_KEY

@@ -441,16 +441,30 @@ input[type=color]{width:36px;height:36px;padding:2px;cursor:pointer;border-radiu
 <!-- ══ TAB 2: ANALYZE ══ -->
 <div id="tab-analyze" class="hidden">
   <div class="sec">
-    <div class="row">
-      <div>
-        <div class="field-label">Anthropic API Key</div>
-        <input type="password" id="anthropicKey" placeholder="sk-ant-..." autocomplete="off">
+    <div class="field-label">CutLab Worker URL <span style="text-transform:none;letter-spacing:0;color:var(--text3)">· free, holds your keys (see worker/README.md)</span></div>
+    <div style="display:flex;gap:8px">
+      <input type="text" inputmode="url" id="workerUrl" placeholder="https://cutlab.your-name.workers.dev" autocomplete="off" onchange="saveSetting('workerUrl')">
+      <button class="btn btn-ghost" type="button" onclick="testWorker()">Test</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <div style="flex:1 1 220px">
+        <div class="field-label">Groq API Key (transcript &amp; captions, free)</div>
+        <input type="password" id="groqKey" placeholder="gsk_... (skip if your Worker has GROQ_KEY)" autocomplete="off" onchange="saveSetting('groqKey')">
       </div>
-      <div>
-        <div class="field-label">Groq API Key (for captions)</div>
-        <input type="password" id="groqKey" placeholder="gsk_..." autocomplete="off">
+      <div style="flex:1 1 220px">
+        <div class="field-label">AI engine (all free)</div>
+        <select id="engineSel" onchange="saveSetting('engineSel')">
+          <option value="auto">Auto: Gemini, then Workers AI</option>
+          <option value="gemini">Gemini only</option>
+          <option value="workers">Workers AI only</option>
+        </select>
       </div>
     </div>
+    <details style="margin-top:10px">
+      <summary class="field-label" style="cursor:pointer">No Worker yet? Use a free Gemini key directly</summary>
+      <input type="password" id="geminiKey" placeholder="AIza... from aistudio.google.com/apikey" autocomplete="off" onchange="saveSetting('geminiKey')">
+      <div style="font-size:11px;color:var(--text2);margin-top:6px">Saved only in this browser. Keep billing off on that Google project so it stays free. Google may use free-tier content to improve its products.</div>
+    </details>
     <div style="margin-top:10px">
       <div class="field-label">Content goal (optional)</div>
       <input type="text" id="goalInput" placeholder="e.g. YouTube channel about Ottawa street food, travel vlog...">
@@ -473,6 +487,7 @@ input[type=color]{width:36px;height:36px;padding:2px;cursor:pointer;border-radiu
 
     <!-- Results -->
     <div id="resultsArea" class="hidden">
+      <div id="engineNote" style="font-family:var(--font-mono);font-size:11px;color:var(--text2);margin-bottom:12px"></div>
       <div class="result-grid">
         <div class="result-card">
           <div class="card-title"><div class="cdot cd-y"></div>Overall Scores</div>
@@ -777,65 +792,158 @@ function flashFrame(i,dataUrl){
   setTimeout(()=>document.getElementById('ff'+i)?.classList.add('done'),400);
 }
 
-/* ── MAIN ANALYSIS ── */
-async function runAnalysis(){
-  const aKey=$('anthropicKey').value.trim();
-  if(!aKey){toast('Enter Anthropic API key','err');return;}
-  if(!S.file){toast('Upload a video first','err');return;}
+/* ════════════════════════════════════════════════════════
+   FREE AI ENGINES
+   Gemini (free tier) watches sampled frames and hears the audio.
+   If Gemini's free daily limit is used up, Workers AI (free 10,000
+   neurons/day) reads a contact sheet plus the Whisper transcript.
+   Keys live in your CutLab Worker (see worker/README.md).
+   ════════════════════════════════════════════════════════ */
+const GEMINI_MODELS=['gemini-flash-latest','gemini-flash-lite-latest','gemini-2.5-flash','gemini-2.5-flash-lite'];
+const INLINE_AUDIO_MAX=8*1024*1024;   // bigger audio goes through the Worker's /upload (Gemini File API)
+const GROQ_CHUNK_SEC=600;             // 10-min WAV chunks stay under Groq's free 25 MB file limit
+const SETTINGS=['workerUrl','groqKey','geminiKey','engineSel'];
 
-  const vid=$('mainVid');
-  // On Android, readyState can be 0 even after file load — try nudging it
-  if(vid.readyState<1){
-    toast('Priming video, please tap Analyze again in 2 seconds…','warn');
-    vid.muted=true;
-    try{ await vid.play(); vid.pause(); vid.currentTime=0; }catch(e){}
-    $('analyzeBtn').disabled=false;
-    return;
+function lsGet(k){try{return localStorage.getItem('cutlab.'+k)||'';}catch(e){return '';}}
+function lsSet(k,v){try{localStorage.setItem('cutlab.'+k,v);}catch(e){}}
+function saveSetting(id){const el=$(id);if(el)lsSet(id,el.value.trim());}
+function loadSettings(){SETTINGS.forEach(id=>{const v=lsGet(id),el=$(id);if(v&&el)el.value=v;});}
+function workerUrl(){return(($('workerUrl')||{}).value||'').trim().replace(/\/+$/,'');}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function shortErr(e){return String(e&&e.message||e).replace(/\s+/g,' ').slice(0,140);}
+
+async function testWorker(){
+  const w=workerUrl();
+  if(!w){toast('Paste your CutLab Worker URL first','err');return;}
+  saveSetting('workerUrl');
+  try{
+    const r=await fetch(w+'/status');const d=await r.json();
+    if(!d.ok)throw new Error(d.error?.message||'unexpected reply');
+    const have=[d.gemini&&'Gemini',d.workersAI&&'Workers AI',d.groq&&'Groq'].filter(Boolean);
+    const miss=[!d.gemini&&'GEMINI_KEY',!d.workersAI&&'AI binding',!d.groq&&'GROQ_KEY'].filter(Boolean);
+    toast('Worker OK: '+(have.join(', ')||'nothing set up yet')+(miss.length?' · missing '+miss.join(', '):''),miss.length?'warn':'ok');
+  }catch(err){toast('Worker test failed: '+shortErr(err),'err');}
+}
+
+/* ── audio: decode once at 16 kHz mono, reused by analysis and captions ── */
+async function getAudio16k(){
+  if(S._audioFile===S.file&&S._audio16!==undefined)return S._audio16;
+  let mono=null;
+  try{
+    const ab=await S.file.arrayBuffer();
+    const OAC=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+    let buf;
+    try{buf=await new OAC(1,1,16000).decodeAudioData(ab.slice(0));}
+    catch(e){const ac=new(window.AudioContext||window.webkitAudioContext)();buf=await ac.decodeAudioData(ab.slice(0));ac.close();}
+    const n=buf.length,ch=buf.numberOfChannels;
+    mono=new Float32Array(n);
+    for(let c=0;c<ch;c++){const d=buf.getChannelData(c);for(let i=0;i<n;i++)mono[i]+=d[i]/ch;}
+    mono=resampleMono(mono,buf.sampleRate,16000);
+  }catch(e){console.warn('No usable audio track',e);mono=null;}
+  S._audioFile=S.file;S._audio16=mono;
+  return mono;
+}
+function audioLevel(mono){
+  if(!mono||!mono.length)return 0;
+  let sum=0,n=0;const step=Math.max(1,Math.floor(mono.length/200000));
+  for(let i=0;i<mono.length;i+=step){sum+=mono[i]*mono[i];n++;}
+  return Math.sqrt(sum/n);
+}
+
+/* ── transcription: your Groq key, or the Worker's ── */
+async function groqAny(blob){
+  const k=($('groqKey').value||'').trim();
+  if(k)return groqTranscribe(blob,k);
+  const w=workerUrl();
+  if(!w)throw new Error('Add a Groq key or your CutLab Worker URL');
+  const fd=new FormData();
+  fd.append('file',blob,'audio.wav');
+  fd.append('model','whisper-large-v3-turbo');
+  fd.append('response_format','verbose_json');
+  fd.append('language','en');
+  fd.append('temperature','0');
+  const res=await fetch(w+'/transcribe',{method:'POST',body:fd});
+  const d=await res.json().catch(()=>({}));
+  if(!res.ok)throw new Error(d.error?.message||'Groq error '+res.status);
+  return d;
+}
+async function transcribeFull(mono){
+  const segs=[];const per=GROQ_CHUNK_SEC*16000;
+  const chunks=Math.ceil(mono.length/per);
+  for(let c=0;c<chunks;c++){
+    $('scanLabel').textContent=chunks>1?`Transcribing speech (part ${c+1} of ${chunks})…`:'Transcribing speech…';
+    const off=c*GROQ_CHUNK_SEC;
+    const res=await groqAny(float32ToWav(mono.subarray(c*per,Math.min((c+1)*per,mono.length)),16000));
+    for(const s of(res.segments||[])){
+      const t=(s.text||'').trim();if(!t)continue;
+      segs.push({s:(s.start||0)+off,e:(s.end??s.start??0)+off,t});
+    }
+    if(!res.segments&&res.text)segs.push({s:off,e:off+Math.min(GROQ_CHUNK_SEC,mono.length/16000-off),t:res.text.trim()});
   }
-  $('analyzeBtn').disabled=true;
-  vid.muted=true; // mute before seeking — required on some Android builds
-  vid.pause();
-  $('filmLoader').classList.add('on');
-  $('resultsArea').classList.add('hidden');
-  setStatus('working','extracting frames…');
-  const dur=S.duration||vid.duration||0;
-  if(!dur){toast('Could not read video duration','err');$('analyzeBtn').disabled=false;return;}
-  const N=12;
-  buildFilmStrip(N);
-  $('scanLabel').textContent='Extracting frames…';
+  return segs;
+}
 
-  const frames=[];
-  for(let i=0;i<N;i++){
-    const t=(dur/(N-1))*i;
-    const dUrl=await extractFrame(vid,t);
-    frames.push({time:t,dataUrl:dUrl});
-    flashFrame(i,dUrl);
-    await new Promise(r=>setTimeout(r,60));
-  }
+/* ── frames ── */
+function grabFrame(vid,time,maxW){
+  return new Promise(res=>{
+    const vw=vid.videoWidth||1280,vh=vid.videoHeight||720,sc=Math.min(1,maxW/vw);
+    const c=document.createElement('canvas');c.width=Math.round(vw*sc);c.height=Math.round(vh*sc);
+    const ctx=c.getContext('2d');let done=false;
+    const finish=()=>{
+      if(done)return;done=true;
+      vid.removeEventListener('seeked',finish);clearTimeout(to);
+      try{ctx.drawImage(vid,0,0,c.width,c.height);}catch(e){}
+      res(c);
+    };
+    vid.addEventListener('seeked',finish);
+    const to=setTimeout(finish,3000);
+    try{vid.currentTime=time;}catch(e){finish();}
+  });
+}
+function makeContactSheet(frames){
+  const pick=[];const n=Math.min(16,frames.length);
+  for(let i=0;i<n;i++)pick.push(frames[Math.round(i*(frames.length-1)/Math.max(1,n-1))]);
+  const cols=4,rows=Math.ceil(n/cols),tw=256,th=Math.round(tw*pick[0].canvas.height/pick[0].canvas.width);
+  const c=document.createElement('canvas');c.width=cols*tw;c.height=rows*th;
+  const x=c.getContext('2d');x.fillStyle='#000';x.fillRect(0,0,c.width,c.height);
+  x.font='bold 18px sans-serif';x.textBaseline='top';
+  pick.forEach((f,i)=>{
+    const cx=(i%cols)*tw,cy=Math.floor(i/cols)*th;
+    x.drawImage(f.canvas,cx,cy,tw,th);
+    const label=f.time.toFixed(0)+'s';const w=x.measureText(label).width+10;
+    x.fillStyle='rgba(0,0,0,.75)';x.fillRect(cx+4,cy+4,w,24);
+    x.fillStyle='#ffe066';x.fillText(label,cx+9,cy+7);
+    x.strokeStyle='#000';x.strokeRect(cx,cy,tw,th);
+  });
+  return c.toDataURL('image/jpeg',.72).split(',')[1];
+}
+function blobToB64(blob){
+  return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(String(r.result).split(',')[1]);r.onerror=rej;r.readAsDataURL(blob);});
+}
 
-  $('scanLabel').textContent='Sending to Claude…';
-  setStatus('working','analyzing with claude…');
-
-  const goal=$('goalInput').value.trim();
-  const content=[];
-
-  content.push({type:'text',text:`You are a professional video editor and viral content strategist specializing in short-form video. Analyze these ${N} frames (sampled evenly) from a ${fmtTime(dur)}-long video.${goal?` Creator goal: "${goal}".`:''}
-
-Your primary task: identify the BEST 60-second clips for maximum views as YouTube Shorts / TikTok / Reels.
+/* ── prompt ── */
+function buildPrompt(dur,goal,segs,nFrames,step,hasAudio){
+  const lines=segs.map(s=>`[${s.s.toFixed(1)}–${s.e.toFixed(1)}] ${s.t}`).join('\n');
+  return `You are a professional video editor and viral short-form strategist. You are given a ${fmtTime(dur)}-long video (${dur.toFixed(1)} seconds) as:
+- ${nFrames} frames sampled about every ${step.toFixed(1)} seconds, each labelled with its time in seconds${hasAudio?'\n- the full audio track (listen for speech, laughter, music, reactions and energy)':''}
+- ${segs.length?'a Whisper transcript with start–end times in seconds':'no transcript: no speech was detected, so treat it as a visual / music video'}
+${goal?`Creator goal: "${goal}"\n`:''}
+Your primary task: identify the BEST ~60-second clips for maximum views as YouTube Shorts / TikTok / Reels.
 
 CLIP SELECTION CRITERIA — rank by viral potential:
-1. High-energy moments, surprising reveals, emotional peaks, punchlines, strong hooks
-2. START POINT: If the clip contains speech, begin just before the start of a sentence or natural speech unit — never cut in mid-sentence. If the clip is silent or purely visual, this rule does not apply.
-3. END POINT: Each clip must feel COMPLETE — ends at a natural sentence end, scene end, or topic resolution. Never end mid-sentence or mid-thought.
-4. Clips should be ~60s (50–70s range). Prefer segments where the opening 3s creates immediate curiosity.
-5. Avoid clips that depend on context from before/after (they should stand alone).
-
+1. High-energy moments, surprising reveals, emotional peaks, punchlines, strong hooks.
+2. START POINT: if the clip has speech, start_seconds must be the start time of a transcript line that begins a sentence — never mid-sentence.
+3. END POINT: the clip must feel complete. If it has speech, end_seconds must be the end time of a transcript line that ends a sentence or thought.
+4. Clips should be ~60 s (50–70 s), or shorter if the video itself is short. The first 3 s should create immediate curiosity.
+5. Each clip must stand alone without context from before or after.
+6. All times are plain numbers of seconds from the start of the video, between 0 and ${dur.toFixed(1)}.
+${segs.length?`\nTRANSCRIPT (seconds):\n${lines}\n`:''}
 Respond ONLY with valid JSON (no markdown, no extra text):
 {
   "scores": {"pacing":<1-10>,"visual_quality":<1-10>,"engagement":<1-10>},
   "content_summary": "<2-3 sentences about what the video is about and its overall quality>",
   "edit_suggestions": [
-    {"type":"cut|keep|trim|reorder","timecode":"<HH:MM:SS–HH:MM:SS or N/A>","note":"<specific suggestion>"}
+    {"type":"cut|keep|trim|reorder","timecode":"<MM:SS–MM:SS or N/A>","note":"<specific suggestion>"}
   ],
   "short_clips": [
     {
@@ -855,29 +963,160 @@ Respond ONLY with valid JSON (no markdown, no extra text):
   ]
 }
 
-Provide 3–4 short_clips (ranked 1–4, rank 1 = highest viral potential), 4–6 edit_suggestions, 5–7 skills_feedback.`});
+Provide 3–4 short_clips (ranked 1–4, rank 1 = highest viral potential), 4–6 edit_suggestions, 5–7 skills_feedback.`;
+}
 
-  for(const f of frames){
-    content.push({type:'image',source:{type:'base64',media_type:'image/jpeg',data:f.dataUrl.split(',')[1]}});
-    content.push({type:'text',text:`Frame at ${fmtTime(f.time)}`});
+function parseClipJSON(text){
+  const s=String(text).replace(/<think>[\s\S]*?<\/think>/gi,'').replace(/```json|```/g,'');
+  const a=s.indexOf('{'),b=s.lastIndexOf('}');
+  if(a<0||b<=a)throw new Error('reply was not JSON');
+  const j=JSON.parse(s.slice(a,b+1));
+  if(!Array.isArray(j.short_clips)||!j.short_clips.length)throw new Error('reply had no clips');
+  return j;
+}
+
+/* ── make every clip start and end on whole transcript lines (no mid-sentence cuts) ── */
+function snapClipsToSpeech(clips,segs,dur){
+  const ends=/[.!?…"”)]$/;
+  for(const c of clips){
+    let s=Math.max(0,Math.min(+c.start_seconds||0,dur)),e=Math.max(0,Math.min(+c.end_seconds||0,dur));
+    if(e<s)[s,e]=[e,s];
+    if(segs.length){
+      let i=segs.findIndex(g=>g.s<=s+0.05&&g.e>s);
+      if(i>=0){
+        // walk back to the start of the sentence if the line we landed in continues one
+        while(i>0&&!ends.test(segs[i-1].t)&&segs[i].s-segs[i-1].e<0.8&&e-segs[i-1].s<=75)i--;
+        s=segs[i].s;
+      }
+      let j=-1;for(let k=0;k<segs.length;k++)if(segs[k].s<e-0.05&&segs[k].e>=e-0.05){j=k;break;}
+      if(j<0){for(let k=segs.length-1;k>=0;k--)if(segs[k].s<e&&segs[k].e>s){j=k;break;}}
+      if(j>=0&&segs[j].e>=e-0.05){
+        while(j<segs.length-1&&!ends.test(segs[j].t)&&segs[j+1].s-segs[j].e<0.8&&segs[j+1].e-s<=75)j++;
+        e=Math.min(dur,segs[j].e+0.25);
+      }
+      s=Math.max(0,s-0.1);
+    }
+    if(e-s<3)e=Math.min(dur,s+Math.min(60,dur));
+    c.start_seconds=+s.toFixed(2);c.end_seconds=+e.toFixed(2);
   }
+  return clips;
+}
+
+/* ── MAIN ANALYSIS ── */
+async function runAnalysis(){
+  ['workerUrl','groqKey','geminiKey'].forEach(saveSetting);
+  const wurl=workerUrl(),gKey=($('geminiKey').value||'').trim(),engine=$('engineSel').value||'auto';
+  if(!wurl&&!gKey){toast('Add your CutLab Worker URL (or a free Gemini key) first','err');return;}
+  if(engine==='workers'&&!wurl){toast('Workers AI runs through your CutLab Worker — add its URL','err');return;}
+  if(!S.file){toast('Upload a video first','err');return;}
+
+  const vid=$('mainVid');
+  // On Android, readyState can be 0 even after file load — try nudging it
+  if(vid.readyState<1){
+    toast('Priming video, please tap Analyze again in 2 seconds…','warn');
+    vid.muted=true;
+    try{ await vid.play(); vid.pause(); vid.currentTime=0; }catch(e){}
+    $('analyzeBtn').disabled=false;
+    return;
+  }
+  $('analyzeBtn').disabled=true;
+  vid.muted=true; // mute before seeking — required on some Android builds
+  vid.pause();
+  $('filmLoader').classList.add('on');
+  $('resultsArea').classList.add('hidden');
+  setStatus('working','extracting frames…');
+  const dur=S.duration||vid.duration||0;
+  if(!dur){toast('Could not read video duration','err');$('analyzeBtn').disabled=false;$('filmLoader').classList.remove('on');return;}
 
   try{
-    const res=await fetch('https://api.anthropic.com/v1/messages',{
-      method:'POST',
-      headers:{'Content-Type':'application/json','x-api-key':aKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
-      body:JSON.stringify({model:'claude-sonnet-4-6',max_tokens:2500,messages:[{role:'user',content}]})
-    });
-    if(!res.ok){const e=await res.json();throw new Error(e.error?.message||'API error '+res.status);}
-    const data=await res.json();
-    const raw=data.content.map(b=>b.text||'').join('');
-    const clean=raw.replace(/```json|```/g,'').trim();
-    const parsed=JSON.parse(clean);
+    // 1. Frames from across the whole video (about one every 2 s, at most 90)
+    const STRIP=12;buildFilmStrip(STRIP);
+    const step=Math.max(2,dur/89),n=Math.min(90,Math.floor(dur/step)+1);
+    const frames=[];let shown=-1;
+    for(let i=0;i<n;i++){
+      const t=Math.min(dur-0.05,i*step);
+      $('scanLabel').textContent=`Reading frames ${i+1} / ${n}…`;
+      const canvas=await grabFrame(vid,t,384);
+      const dataUrl=canvas.toDataURL('image/jpeg',.55);
+      frames.push({time:t,canvas,b64:dataUrl.split(',')[1]});
+      const si=Math.floor(i*STRIP/n);
+      if(si!==shown){shown=si;flashFrame(si,dataUrl);}
+    }
 
+    // 2. Audio + transcript
+    setStatus('working','listening…');
+    $('scanLabel').textContent='Listening to the audio…';
+    const mono=await getAudio16k();
+    let segs=[];
+    if(mono&&audioLevel(mono)>0.003){
+      try{segs=await transcribeFull(mono);}
+      catch(err){toast('Transcript skipped: '+shortErr(err),'warn');}
+    }
+    S.fullTranscript=segs;
+
+    const goal=$('goalInput').value.trim();
+    const prompt=buildPrompt(dur,goal,segs,frames.length,step,!!mono);
+    const tried=[];let result=null;
+
+    // 3. Gemini (free): frames + audio
+    if(engine!=='workers'&&(wurl||gKey)){
+      let audioPart=null;
+      if(mono){
+        const wav=float32ToWav(mono,16000);
+        if(wav.size<=INLINE_AUDIO_MAX){
+          audioPart={inline_data:{mime_type:'audio/wav',data:await blobToB64(wav)}};
+        }else if(wurl){
+          try{
+            $('scanLabel').textContent='Sending the audio to Gemini…';
+            const r=await fetch(wurl+'/upload',{method:'POST',headers:{'Content-Type':'audio/wav'},body:wav});
+            const d=await r.json();
+            if(!r.ok||!d.uri)throw new Error(d.error?.message||'HTTP '+r.status);
+            audioPart={file_data:{mime_type:d.mime||'audio/wav',file_uri:d.uri}};
+          }catch(err){tried.push('audio upload: '+shortErr(err));}
+        }
+      }
+      const parts=[{text:prompt}];
+      if(audioPart)parts.push(audioPart);
+      for(const f of frames){parts.push({text:`Frame at ${f.time.toFixed(1)}s`});parts.push({inline_data:{mime_type:'image/jpeg',data:f.b64}});}
+      const body=JSON.stringify({contents:[{role:'user',parts}],generationConfig:{responseMimeType:'application/json',temperature:0.4,maxOutputTokens:8192}});
+      for(const m of GEMINI_MODELS){
+        $('scanLabel').textContent='Gemini is watching and listening…';
+        setStatus('working','analyzing with gemini…');
+        try{
+          const url=wurl?`${wurl}/gemini/${m}`:`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(gKey)}`;
+          const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body});
+          const d=await r.json().catch(()=>({}));
+          if(!r.ok)throw new Error(`HTTP ${r.status} ${d.error?.message||''}`);
+          const text=(d.candidates?.[0]?.content?.parts||[]).filter(p=>p.text&&!p.thought).map(p=>p.text).join('');
+          result={engine:'Gemini',model:m,data:parseClipJSON(text),heard:!!audioPart};
+          break;
+        }catch(err){tried.push(`${m}: ${shortErr(err)}`);}
+      }
+    }
+
+    // 4. Workers AI (free) fallback: contact sheet + transcript
+    if(!result&&engine!=='gemini'&&wurl){
+      $('scanLabel').textContent='Workers AI is reading the contact sheet…';
+      setStatus('working','analyzing with workers ai…');
+      try{
+        const sheet=makeContactSheet(frames);
+        const r=await fetch(wurl+'/workers-ai',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({prompt:prompt+'\n\nThe image is a contact sheet: a grid of frames from across the video, each labelled with its time in seconds.',sheet})});
+        const d=await r.json().catch(()=>({}));
+        if(!r.ok)throw new Error(d.error?.message||'HTTP '+r.status);
+        result={engine:'Workers AI',model:d.model.split('/').pop(),data:parseClipJSON(d.text),heard:false};
+      }catch(err){tried.push('workers-ai: '+shortErr(err));}
+    }
+
+    if(!result)throw new Error('No free engine could analyze this video. '+tried.join(' | '));
+
+    // 5. Clips, snapped to whole sentences
+    const parsed=result.data;
+    snapClipsToSpeech(parsed.short_clips,segs,dur);
     S.analysisResult=parsed;
-    // Build clip objects
-    S.clips=(parsed.short_clips||[]).map(c=>({
+    S.clips=(parsed.short_clips||[]).map((c,i)=>({
       ...c,
+      rank:+c.rank||i+1,
       id:uid(),
       captions:[],
       style:defaultStyle(),
@@ -887,17 +1126,19 @@ Provide 3–4 short_clips (ranked 1–4, rank 1 = highest viral potential), 4–
       faceTrackEnabled:true,
     }));
 
+    const note=$('engineNote');
+    if(note)note.textContent=`Analyzed free by ${result.engine} (${result.model}) · ${frames.length} frames`+
+      (result.heard?' + audio':'')+(segs.length?` + transcript (${segs.length} lines) · clips trimmed to whole sentences`:' · no speech found');
     renderAnalysisResults(parsed);
     $('filmLoader').classList.remove('on');
     $('resultsArea').classList.remove('hidden');
     setStatus('ready','analysis complete');
-    toast(`Found ${S.clips.length} clips`,'ok');
+    toast(`Found ${S.clips.length} clips with ${result.engine}`,'ok');
     buildClipCards();
-
   }catch(err){
     $('filmLoader').classList.remove('on');
     setStatus('','error');
-    toast('Error: '+err.message,'err');
+    toast('Error: '+shortErr(err),'err');
     console.error(err);
   }
   $('analyzeBtn').disabled=false;
@@ -916,14 +1157,14 @@ function renderAnalysisResults(data){
   const es=$('editSuggestions');es.innerHTML='';
   (data.edit_suggestions||[]).forEach(s=>{
     const tc={cut:'et-cut',keep:'et-keep',trim:'et-trim',reorder:'et-reorder'}[s.type]||'et-trim';
-    es.innerHTML+=`<div class="edit-item"><div class="edit-head"><span class="etag ${tc}">${(s.type||'').toUpperCase()}</span><span class="etime">${s.timecode||''}</span></div><div class="edit-note">${s.note}</div></div>`;
+    es.innerHTML+=`<div class="edit-item"><div class="edit-head"><span class="etag ${tc}">${esc((s.type||'').toUpperCase())}</span><span class="etime">${esc(s.timecode||'')}</span></div><div class="edit-note">${esc(s.note)}</div></div>`;
   });
   // Skills
   const sf=$('skillsFeedback');sf.innerHTML='';
   (data.skills_feedback||[]).forEach(f=>{
     const icon={strong:'✓',improve:'△',critical:'✕'}[f.rating]||'•';
     const color={strong:'var(--green)',improve:'var(--accent)',critical:'var(--red)'}[f.rating]||'var(--text2)';
-    sf.innerHTML+=`<div class="fb-item"><div class="fb-ico" style="color:${color}">${icon}</div><div class="fb-body"><div class="fb-area">${f.area}</div><div class="fb-tip">${f.tip}</div></div></div>`;
+    sf.innerHTML+=`<div class="fb-item"><div class="fb-ico" style="color:${color}">${icon}</div><div class="fb-body"><div class="fb-area">${esc(f.area)}</div><div class="fb-tip">${esc(f.tip)}</div></div></div>`;
   });
 }
 
@@ -949,9 +1190,9 @@ function buildClipCards(){
       <div class="clip-card-head" onclick="toggleClipCard(${clip.id})">
         <div class="clip-rank">${clip.rank}</div>
         <div class="clip-info">
-          <div class="clip-title">${clip.title}</div>
+          <div class="clip-title">${esc(clip.title)}</div>
           <div class="clip-meta">${fmtTime(clip.start_seconds)} → ${fmtTime(clip.end_seconds)} · ${dur}s · viral score ${clip.viral_score}/10 · ${clip.has_speech===false?'<span style="color:var(--text3);font-size:10px">visual only</span>':'<span style="color:var(--blue);font-size:10px">speech · sentence-aligned</span>'}</div>
-          <div class="clip-hook">${clip.viral_hook}</div>
+          <div class="clip-hook">${esc(clip.viral_hook)}</div>
         </div>
         <svg class="clip-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
       </div>
@@ -1413,39 +1654,36 @@ function hexRGB(h){
    ════════════════════════════════════════════════════════ */
 async function transcribeClip(id){
   const clip=S.clips.find(c=>c.id===id);if(!clip)return;
-  const groqKey=$('groqKey').value.trim();
-  if(!groqKey){toast('Enter Groq API key in the Analyze tab','err');return;}
-  const vid=$('mainVid');
   if(!S.file){toast('No video file','err');return;}
+  // Reuse the transcript made during analysis: no second Groq call needed
+  if(S.fullTranscript&&S.fullTranscript.length&&S._audioFile===S.file){
+    const cs=clip.start_seconds,ce=clip.end_seconds,caps=[];
+    for(const g of S.fullTranscript){
+      if(g.e<=cs||g.s>=ce)continue;
+      const s=Math.max(g.s,cs)-cs,e=Math.min(g.e,ce)-cs;
+      if(e>s)caps.push(...splitIntoSegments(g.t,s,e));
+    }
+    if(caps.length){
+      clip.captions=caps.map(c=>({id:uid(),...c}));
+      setCapStatus(id,`${clip.captions.length} captions ready`);
+      toast(`${clip.captions.length} captions for "${clip.title}"`,'ok');
+      return;
+    }
+  }
+  if(!($('groqKey').value||'').trim()&&!workerUrl()){toast('Add a Groq key or your CutLab Worker URL in the Analyze tab','err');return;}
 
   setCapStatus(id,'Decoding audio…');
   setStatus('working','transcribing…');
 
   try{
-    const ab=await S.file.arrayBuffer();
-    const actx=new(window.AudioContext||window.webkitAudioContext)();
-    const audioBuf=await actx.decodeAudioData(ab.slice(0));
-    actx.close();
-
-    // Extract the clip's time range as mono 16kHz WAV
-    const sr=audioBuf.sampleRate;
-    const startSample=Math.floor(clip.start_seconds*sr);
-    const endSample=Math.min(Math.ceil(clip.end_seconds*sr),audioBuf.length);
-    let mono;
-    if(audioBuf.numberOfChannels===1){
-      mono=audioBuf.getChannelData(0).slice(startSample,endSample);
-    }else{
-      const ch0=audioBuf.getChannelData(0);const ch1=audioBuf.getChannelData(1);
-      const len=endSample-startSample;
-      mono=new Float32Array(len);
-      for(let i=0;i<len;i++)mono[i]=(ch0[startSample+i]+ch1[startSample+i])*.5;
-    }
-    // Resample to 16kHz
-    const mono16=resampleMono(mono,sr,16000);
+    const all=await getAudio16k();
+    if(!all)throw new Error('This video has no readable audio track');
+    // The clip's time range as mono 16kHz WAV
+    const mono16=all.subarray(Math.floor(clip.start_seconds*16000),Math.min(Math.ceil(clip.end_seconds*16000),all.length));
     const wav=float32ToWav(mono16,16000);
 
     setCapStatus(id,'Sending to Groq Whisper…');
-    const result=await groqTranscribe(wav,groqKey);
+    const result=await groqAny(wav);
     const caps=processGroqSegments(result,0,clip.end_seconds-clip.start_seconds);
     clip.captions=caps.map(c=>({id:uid(),...c}));
     setCapStatus(id,`${clip.captions.length} captions ready`);
@@ -1912,6 +2150,7 @@ function setExpPct(n){n=Math.max(0,Math.min(100,n));$('expFill').style.width=n+'
    INIT
    ════════════════════════════════════════════════════════ */
 goTab('upload');
+try{loadSettings();}catch(e){}
 </script>
 </body>
 </html>
