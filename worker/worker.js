@@ -1,4 +1,5 @@
-// CutLab — companion Cloudflare Worker (free services only)
+// CutLab / SWoW free-AI Worker — companion Cloudflare Worker (free services only)
+// Used by CutLab, and by The Loom and the COVID-19 Hub through /chat.
 //
 // A thin, key-holding proxy. It never parses the big uploads (the Workers Free plan allows only
 // ~10 ms of CPU per request), it just streams them on to Google or Groq with your key attached.
@@ -9,6 +10,9 @@
 //   POST /upload                 -> raw audio bytes in, {uri, mime} out (Gemini File API, for long audio)
 //   POST /workers-ai {prompt, sheet} -> {model, text}   (fallback: Workers AI vision on a contact sheet)
 //   POST /transcribe             -> Groq Whisper (multipart form passed straight through)
+//   POST /chat {system, prompt, maxTokens, json, prefer} -> {engine, model, text}
+//                                   free text AI for any of your apps: Gemini free tier first,
+//                                   then Workers AI (Gemma 4, Llama 3.3) when Gemini's daily limit is used up
 //
 // Secrets (Settings > Variables and Secrets, type "Secret"):
 //   GEMINI_KEY  — free key from https://aistudio.google.com/apikey (keep billing OFF on that project)
@@ -18,12 +22,19 @@
 //   LIMITS      — optional KV namespace: makes the daily Workers AI call cap exact
 // Vars:
 //   ALLOWED_ORIGINS        — comma list of sites allowed to call this Worker
-//   WORKERS_AI_DAILY_CALLS — cap on fallback calls per day (default 40, well inside the free neurons)
+//   WORKERS_AI_DAILY_CALLS — cap on CutLab's vision fallback calls per day (default 40)
+//   CHAT_DAILY_CALLS       — cap on /chat Workers AI calls per day (default 300, about 7,500 neurons)
 //
 // Nothing here can create a bill: the Gemini key has no billing account behind it, and on the
 // Workers Free plan Workers AI simply stops for the day when the free neurons run out.
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com';
+const CHAT_GEMINI = {
+  quality: ['gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'],
+  volume: ['gemini-flash-lite-latest', 'gemini-2.5-flash-lite', 'gemini-flash-latest', 'gemini-2.5-flash'],
+};
+const CHAT_WORKERS_AI = ['@cf/google/gemma-4-26b-a4b-it', '@cf/meta/llama-3.3-70b-instruct-fp8-fast'];
+const cooling = new Map(); // model -> time its free daily limit was hit (skip it for 10 minutes)
 const WORKERS_AI_MODELS = [
   '@cf/google/gemma-4-26b-a4b-it',
   '@cf/meta/llama-4-scout-17b-16e-instruct',
@@ -107,12 +118,70 @@ export default {
         return json({ error: { message: 'No Workers AI model answered: ' + tried.join(' | ') } }, 502);
       }
 
+      if (path === '/chat' && request.method === 'POST') {
+        const body = await request.json(); // small: a system prompt and a message
+        const out = await freeChat(env, body);
+        return json(out, out.error ? 502 : 200);
+      }
+
       return json({ error: { message: 'Not found' } }, 404);
     } catch (e) {
       return json({ error: { message: short(e) } }, 500);
     }
   },
 };
+
+// Free text generation for any app: Gemini free tier, then Workers AI free neurons.
+async function freeChat(env, b) {
+  const system = String(b.system || ''), prompt = String(b.prompt || '');
+  const maxTokens = Math.min(8192, Math.max(64, +b.maxTokens || 1200));
+  const wantJSON = !!b.json, tried = [];
+  if (env.GEMINI_KEY && b.engine !== 'workers') {
+    for (const model of CHAT_GEMINI[b.prefer === 'volume' ? 'volume' : 'quality']) {
+      if (Date.now() - (cooling.get(model) || 0) < 600000) continue;
+      try {
+        const r = await fetch(`${GEMINI_BASE}/v1beta/models/${model}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_KEY },
+          body: JSON.stringify({
+            ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: { maxOutputTokens: Math.max(maxTokens * 2, 2048), temperature: b.temperature ?? 0.8,
+              ...(wantJSON ? { responseMimeType: 'application/json' } : {}) },
+          }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (r.status === 429) cooling.set(model, Date.now());
+        if (!r.ok) throw new Error(`HTTP ${r.status} ${d.error && d.error.message || ''}`);
+        const text = ((d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts) || [])
+          .filter(p => p.text && !p.thought).map(p => p.text).join('').trim();
+        if (!text) throw new Error('empty reply');
+        return { engine: 'gemini', model, text, tried };
+      } catch (e) { tried.push(`${model}: ${short(e)}`); }
+    }
+  }
+  if (env.AI && b.engine !== 'gemini') {
+    const cap = parseInt(env.CHAT_DAILY_CALLS || '300', 10);
+    const key = 'chat:' + new Date().toISOString().slice(0, 10);
+    const used = env.LIMITS ? parseInt((await env.LIMITS.get(key)) || '0', 10) : 0;
+    if (used >= cap) tried.push(`workers-ai: daily cap of ${cap} calls reached`);
+    else for (const model of CHAT_WORKERS_AI) {
+      try {
+        const r = await env.AI.run(model, {
+          messages: [...(system ? [{ role: 'system', content: system + (wantJSON ? '\nReply with valid JSON only.' : '') }] : []), { role: 'user', content: prompt }],
+          max_tokens: maxTokens, temperature: b.temperature ?? 0.8,
+        });
+        const text = (typeof r === 'string' ? r
+          : r && r.response != null ? (typeof r.response === 'string' ? r.response : JSON.stringify(r.response))
+          : (r && r.choices && r.choices[0] && r.choices[0].message && r.choices[0].message.content) || '').trim();
+        if (!text) throw new Error('empty reply');
+        if (env.LIMITS) await env.LIMITS.put(key, String(used + 1), { expirationTtl: 172800 });
+        return { engine: 'workers-ai', model: model.split('/').pop(), text, tried };
+      } catch (e) { tried.push(`${model.split('/').pop()}: ${short(e)}`); }
+    }
+  }
+  return { error: { message: 'No free AI engine answered. ' + (tried.join(' | ') || 'Set GEMINI_KEY or the AI binding on the Worker.') } };
+}
 
 // Workers AI vision models take one image, so the page sends a labelled contact sheet.
 async function workersAIGenerate(env, model, body) {

@@ -1,4 +1,4 @@
-# CutLab Worker
+# CutLab Worker (also your free AI for other apps)
 
 A small Cloudflare Worker that keeps your API keys off the CutLab page and runs the clip analysis on free services only:
 
@@ -20,6 +20,12 @@ No credit card is involved anywhere, so nothing can bill you.
 7. Copy the Worker's address (it looks like `https://cutlab.YOUR-NAME.workers.dev`), open CutLab → *Analyze*, paste it into **CutLab Worker URL**, and tap **Test**.
 
 Prefer the command line? From this folder: `npx wrangler deploy`, then `npx wrangler secret put GEMINI_KEY` and `npx wrangler secret put GROQ_KEY`.
+
+## Using it from your other apps
+
+The Worker also has a general **/chat** endpoint for free text AI. The Loom and the COVID-19 Research Hub use it: paste this Worker's address into their "Free AI" box. It tries Gemini's free tier first (Flash, then Flash-Lite), then Workers AI (Gemma 4, then Llama 3.3) when Gemini's daily limit is used up. `CHAT_DAILY_CALLS` (default 300, needs the `LIMITS` KV binding to be exact) keeps those apps inside the free neurons.
+
+If you set up the Worker before 8 December 2026, paste the new `worker.js` into it again so it has /chat.
 
 ## Notes
 
